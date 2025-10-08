@@ -7,6 +7,7 @@ import cv_bridge # type: ignore
 import threading
 import numpy as np
 from math import sqrt 
+import time
 
 # import DTROS-related classes
 from duckietown.dtros import DTROS,DTParam,NodeType,ParamType # type: ignore
@@ -50,6 +51,8 @@ class Centroids(DTROS):
         
         # Publishers
         self.pub_centroid = rospy.Publisher('~image/centroids', Float32MultiArray, queue_size=1)
+
+        self.algo_loop_time = rospy.Publisher('~image/centroids/time_characteristics' , Float32 ,queue_size =0)
             
     def chunk_image(self,image):
         
@@ -88,8 +91,12 @@ class Centroids(DTROS):
         if M['m00'] != 0:
             # Calculate the center of mass (centroid)
             cx = int(M['m10'] / M['m00'])
-            self.error_buffer.pop(0)
-            self.error_buffer.append(self.error['norm'])
+            
+            
+            
+            #self.error_buffer.pop(0)
+            #self.error_buffer.append(self.error['norm'])
+            
             cy = int(M['m01'] / M['m00'])
         else:
             return None
@@ -136,7 +143,8 @@ class Centroids(DTROS):
     def callback(self, msg) -> None:
 
         if self.centroidAlgo == 1:
-            try:           
+            try:
+                start = time.time()           
                 # Read input image
                 image = self.cvbridge.compressed_imgmsg_to_cv2(msg)
                 
@@ -183,12 +191,15 @@ class Centroids(DTROS):
                 self.send_points = Float32MultiArray()
                 self.send_points.data = [coordinate for point in self.points for coordinate in point]
                 self.pub_centroid.publish(self.send_points)
-            
+                end = time.time()
+                time_elapsed = end - start 
+                self.algo_loop_time.publish(time_elapsed)
             except cv_bridge.CvBridgeError as e:
                 rospy.logerr("CvBridge Error: {0}".format(e))
 
         elif self.centroidAlgo == 0:
             try:           
+                start = time.time()
                 self.get_centroids_of_image(msg)
                     
                 # Publish the centers 
@@ -196,7 +207,9 @@ class Centroids(DTROS):
                     self.send_points = Float32MultiArray()
                     self.send_points.data = [coordinate for point in self.points for coordinate in point]
                     self.pub_centroid.publish(self.send_points)
-            
+                end = time.time()
+                time_elapsed = end - start 
+                self.algo_loop_time.publish(time_elapsed)
             except cv_bridge.CvBridgeError as e:
                 rospy.logerr("CvBridge Error: {0}".format(e))
 

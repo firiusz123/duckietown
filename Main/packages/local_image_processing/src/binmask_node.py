@@ -32,7 +32,7 @@ class Binmask(DTROS):
         self.searchArea = DTParam('~search_area', param_type=ParamType.DICT)
 
         #need to get rid of this asap
-        self.default_target_image = cv2.imread("/code/catkin_ws/src/Main/packages/local_image_processing/config/binmask_node/frame_0.png")
+        self.default_target_image = cv2.imread("/code/catkin_ws/src/Main/packages/local_image_processing/config/binmask_node/ideal_img.png")
         # Convert color mask to np.array
         self.colorLineMask = {k : np.array(v) for k, v in self.color.value.items()}
         
@@ -105,7 +105,7 @@ class Binmask(DTROS):
             # Read input image            
             image = self.cvbridge.compressed_imgmsg_to_cv2(msg)
             #applying the histogram matching 
-            image = self.match_histograms(image , self.default_target_image)
+            #image = self.match_histograms(image , self.default_target_image)
             
             #image = cv2.blur(image,(5,5))
             

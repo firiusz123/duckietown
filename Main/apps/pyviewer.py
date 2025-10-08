@@ -6,12 +6,16 @@ from tkinter import Tk, Label, Scale, HORIZONTAL, Button, Frame
 from sensor_msgs.msg import CompressedImage
 from cv_bridge import CvBridge
 from PIL import Image, ImageTk
+import yaml
+import os
+
 
 class ImageViewer:
     def __init__(self, root):
         self.root = root
         self.root.title("ROS Image Viewer with HSV Filter")
-
+        self.CONFIG_PATH = os.path.join( os.path.dirname(__file__),"../packages/local_image_processing/config/binmask_node/color/yellow.yaml")
+        
         # Initialize the CvBridge
         self.bridge = CvBridge()
 
@@ -23,7 +27,7 @@ class ImageViewer:
         self.image_label_filtered.pack(side="right")
 
         # Set up the ROS subscriber for the compressed image topic
-        self.sub_image = rospy.Subscriber("/d3/camera_node/image/compressed", CompressedImage, self.image_callback)
+        self.sub_image = rospy.Subscriber("/d1/camera_node/image/compressed", CompressedImage, self.image_callback)
 
         # Frame for sliders
         slider_frame = Frame(self.root)
@@ -62,6 +66,9 @@ class ImageViewer:
         self.invert_mask_button = Button(self.root, text="Invert Mask", command=self.invert_mask)
         self.invert_mask_button.pack(side="bottom")
 
+        self.save_yaml_button = Button(self.root, text="Save to yellow.yaml", command=self.save_config)
+        self.save_yaml_button.pack(side="bottom")
+
         # Save image button
         self.save_button = Button(self.root, text="Save Image", command=self.save_image)
         self.save_button.pack(side="bottom")
@@ -79,6 +86,33 @@ class ImageViewer:
         except Exception as e:
             rospy.logerr("Failed to convert image: %s", e)
 
+    def save_config(self):
+        hue_min = self.hue_min_slider.get()
+        hue_max = self.hue_max_slider.get()
+        sat_min = self.sat_min_slider.get()
+        sat_max = self.sat_max_slider.get()
+        val_min = self.val_min_slider.get()
+        val_max = self.val_max_slider.get()
+
+        # scale hue values to 0–180 like in HSV
+        hue_min_scaled = int(hue_min * 180 / 255)
+        hue_max_scaled = int(hue_max * 180 / 255)
+
+        lower1 = [hue_min_scaled, sat_min, val_min]
+        upper1 = [hue_max_scaled, sat_max, val_max]
+
+        data = {
+            "color": {
+                "name": "yellow",
+                "lower1": lower1,
+                "upper1": upper1,
+                "lower2": [0, 0, 0],
+                "upper2": [0, 0, 0]
+            }
+        }
+
+        with open(self.CONFIG_PATH, "w") as f:
+            yaml.safe_dump(data, f)
     def update_filter(self, event=None):
         if self.cv_image is not None:
             hue_min = self.hue_min_slider.get()
