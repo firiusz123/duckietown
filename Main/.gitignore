@@ -1,4 +1,5 @@
 *.bag
 *.bag*
-
+!*/apps/slicing_method.bag
+!*/apps/cv2_method.bag
 *.zip*
