@@ -1,159 +1,150 @@
 #!/usr/bin/env python3
+"""
+Binary Mask Node - Applies HSV color thresholding to camera images.
 
-import rospy # type: ignore
-import cv2 # type: ignore
-import cv_bridge # type: ignore
-import numpy as np # type: ignore
-from math import sqrt # type: ignore
+This node processes camera images to create binary masks based on HSV color ranges,
+useful for detecting colored lines and objects in the scene.
+"""
+
+import rospy
+import cv2
+import numpy as np
+from cv_bridge import CvBridge, CvBridgeError
 
 # import DTROS-related classes
-from duckietown.dtros import DTROS,DTParam, NodeType, ParamType # type: ignore
+from duckietown.dtros import DTROS, DTParam, NodeType, ParamType
 
-# import messages and services # type: ignore
-from sensor_msgs.msg import CompressedImage # type: ignore
-from std_msgs.msg import Int8MultiArray,MultiArrayDimension  # type: ignore
+# import messages
+from sensor_msgs.msg import CompressedImage
 
-class Binmask(DTROS):
+
+class BinmaskNode(DTROS):
+    """
+    Creates binary masks from camera images based on HSV color thresholding.
+    
+    Subscribes to:
+        ~image/in/compressed (CompressedImage): Input camera image
+        
+    Publishes:
+        ~image/mask/compressed (CompressedImage): Binary masked image
+        ~image/mask/hsv/compressed (CompressedImage): HSV color space image
+        ~image/out/compressed (CompressedImage): Debug output image
+    """
 
     def __init__(self, node_name):
-
-        super(Binmask, self).__init__(
+        """Initialize the Binmask Node."""
+        super(BinmaskNode, self).__init__(
             node_name=node_name,
             node_type=NodeType.PERCEPTION
         )
         
-        # Read color mask  
-        self.color = DTParam('~color', param_type=ParamType.DICT)
+        # Load parameters
+        self._load_parameters()
+        
+        # Initialize CV bridge
+        self._cv_bridge = CvBridge()
+        
+        # Setup publishers
+        self._pub_mask = rospy.Publisher(
+            '~image/mask/compressed',
+            CompressedImage,
+            queue_size=1
+        )
+        self._pub_hsv = rospy.Publisher(
+            '~image/mask/hsv/compressed', 
+            CompressedImage,
+            queue_size=1
+        )
+        self._pub_debug_img = rospy.Publisher(
+            '~image/out/compressed', 
+            CompressedImage, 
+            queue_size=1
+        )
+
+        # Setup subscribers
+        self._sub_image = rospy.Subscriber(
+            '~image/in/compressed', 
+            CompressedImage, 
+            self._cb_image, 
+            queue_size=1
+        )
+
+        rospy.loginfo(f"[{self.node_name}] Initialized")
+
+    def _load_parameters(self):
+        """Load all node parameters."""
+        # Read color mask parameters
+        color_param = DTParam('~color', param_type=ParamType.DICT)
+        self._color_line_mask = {
+            k: np.array(v) for k, v in color_param.value.items()
+        }
 
         # Camera parameters
-        self.imageParam = DTParam('~image_param', param_type=ParamType.DICT)
+        image_param = DTParam('~image_param', param_type=ParamType.DICT)
+        self._img_height = image_param.value['height']
+        self._img_width = image_param.value['width']
 
-        # Search area of followed line
-        self.searchArea = DTParam('~search_area', param_type=ParamType.DICT)
+        # Search area parameters
+        search_area_param = DTParam('~search_area', param_type=ParamType.DICT)
+        self._search_area = search_area_param.value
 
-        #need to get rid of this asap
-        self.default_target_image = cv2.imread("/code/catkin_ws/src/Main/packages/local_image_processing/config/binmask_node/ideal_img.png")
-        # Convert color mask to np.array
-        self.colorLineMask = {k : np.array(v) for k, v in self.color.value.items()}
-        
         # Normalization factor
-        self.notmalizeFactor = float(1.0 / (self.imageParam.value['width'] / 2.0))
+        self._normalize_factor = float(1.0 / (self._img_width / 2.0))
+
+    def _cb_image(self, msg):
+        """
+        Process incoming camera image to create binary mask.
         
-        self.cvbridge = cv_bridge.CvBridge()
-        
-        # =========== Publishers =========== 
-
-        # Ready mask for later processing
-        self.pub_mask = rospy.Publisher('~image/mask/compressed',CompressedImage,queue_size = 1)
-
-        # HSV image for alternative image display and debugging
-        self.pubHSV = rospy.Publisher('~image/mask/hsv/compressed', CompressedImage,queue_size = 1)
-
-        # =========== Subscribers =========== 
-
-        # Subscribe to image topic
-        self.sub_image = rospy.Subscriber('~image/in/compressed', CompressedImage, self.callback, queue_size=1)
-                
-        # Transformed image
-        self.pubDebugImage = rospy.Publisher('~image/out/compressed', CompressedImage, queue_size=1)
-
-
-    def match_histograms(self, source, target_bgr):
-        # Convert BGR to LAB
-        source_lab = cv2.cvtColor(source, cv2.COLOR_BGR2LAB)
-        # rospy.loginfo("Source")
-        target_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB)
-        # rospy.loginfo("Target")
-
-        matched_lab = np.zeros_like(source_lab)
-
-        # For each channel in LAB
-        for ch in range(3):
-            src = source_lab[:, :, ch].ravel()
-            tgt = target_lab[:, :, ch].ravel()
-
-            # For A and B channels (ch=1,2), shift values to [0,255]
-           
-
-            # Compute histograms (256 bins over the valid range)
-            src_hist, bins = np.histogram(src, bins=256, range=(0,255), density=True)
-            tgt_hist, _ = np.histogram(tgt, bins=256, range=(0,255), density=True)
-
-            src_cdf = np.cumsum(src_hist)
-            tgt_cdf = np.cumsum(tgt_hist)
-
-            src_cdf = src_cdf / src_cdf[-1]
-            tgt_cdf = tgt_cdf / tgt_cdf[-1]
-
-            lookup = np.zeros(256, dtype=np.uint8)
-            for i in range(256):
-                diff = np.abs(tgt_cdf - src_cdf[i])
-                lookup[i] = np.argmin(diff)
-
-            # Map source pixels
-            if ch == 0:
-                matched_lab[:, :, ch] = lookup[source_lab[:, :, ch]]
-            else:
-                matched_lab[:, :, ch] = lookup[source_lab[:, :, ch]]
-
-        # Convert back LAB to BGR
-        matched_bgr = cv2.cvtColor(matched_lab, cv2.COLOR_LAB2BGR)
-        return matched_bgr
-
-    def callback(self, msg) -> None:
-        try:           
-            # Read input image            
-            image = self.cvbridge.compressed_imgmsg_to_cv2(msg)
-            #applying the histogram matching 
-            #image = self.match_histograms(image , self.default_target_image)
+        Args:
+            msg: CompressedImage message
+        """
+        try:
+            # Convert compressed image to cv2
+            image = self._cv_bridge.compressed_imgmsg_to_cv2(msg)
             
-            #image = cv2.blur(image,(5,5))
+            # Convert to HSV color space
+            image_hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
             
-            # Convert image to HSV color space
-            imageHSV = cv2.cvtColor(image,cv2.COLOR_RGB2HSV)
-            imageMessageHSV = self.cvbridge.cv2_to_compressed_imgmsg(np.concatenate(([imageHSV]),axis=1).reshape(
-               (self.imageParam.value['height'], self.imageParam.value['width'], 3)), 'jpg')
+            # Publish HSV image for debugging
+            hsv_msg = self._cv_bridge.cv2_to_compressed_imgmsg(image_hsv, 'jpg')
+            hsv_msg.header.stamp = rospy.Time.now()
+            self._pub_hsv.publish(hsv_msg)
             
-            # Send the converted image
-            imageMessageHSV.header.stamp = rospy.Time.now()
-            self.pubHSV.publish(imageMessageHSV)
+            # Apply color masks
+            lower_mask = cv2.inRange(
+                image_hsv,
+                self._color_line_mask['lower1'], 
+                self._color_line_mask['upper1']
+            )
+            upper_mask = cv2.inRange(
+                image_hsv, 
+                self._color_line_mask['lower2'], 
+                self._color_line_mask['upper2']
+            )
+
+            # Combine masks
+            full_mask = cv2.bitwise_or(lower_mask, upper_mask)
+
+            # Apply mask to image
+            result_mask = cv2.bitwise_and(image, image, mask=full_mask)
+
+            # Publish masked image
+            mask_msg = self._cv_bridge.cv2_to_compressed_imgmsg(result_mask, 'jpg')
+            mask_msg.header.stamp = rospy.Time.now()
+            self._pub_mask.publish(mask_msg)
             
-            # Find follow line
-            lowerMask = cv2.inRange(imageHSV,self.colorLineMask['lower1'], self.colorLineMask['upper1'])
-            upperMask = cv2.inRange(imageHSV, self.colorLineMask['lower2'], self.colorLineMask['upper2'])
+            # Publish debug image
+            debug_msg = self._cv_bridge.cv2_to_compressed_imgmsg(image, 'jpg')
+            debug_msg.header.stamp = rospy.Time.now()
+            self._pub_debug_img.publish(debug_msg)
 
-            # Combine the masks
-            fullMask = cv2.bitwise_or(lowerMask, upperMask)
+        except CvBridgeError as e:
+            rospy.logerr(f"[{self.node_name}] CvBridge Error: {e}")
 
-            # Mask image
-            resultMask = cv2.bitwise_and(image,image, mask=fullMask)
 
-            # Mask publishing
-            msgMask = self.cvbridge.cv2_to_compressed_imgmsg(np.concatenate(([resultMask]),axis=1).reshape(
-                (self.imageParam.value['height'], self.imageParam.value['width'], 3)), 'jpg')
-            
-            # Send the binary image
-            msgMask.header.stamp = rospy.Time.now()
-            self.pub_mask.publish(msgMask)
-                        
-            # Debug image publishing
-            debug_out_image = self.cvbridge.cv2_to_compressed_imgmsg(np.concatenate(([image]),axis=1).reshape(
-               (self.imageParam.value['height'], self.imageParam.value['width'], 3)), 'jpg')
-            
-            # Send the debug image
-            debug_out_image.header.stamp = rospy.Time.now()
-            self.pubDebugImage.publish(debug_out_image)
-
-        except cv_bridge.CvBridgeError as e:
-            rospy.logerr("CvBridge Error: {0}".format(e))
-
-        
 if __name__ == '__main__':
-    # ===================== TO BE REMOVED ===================== .imageParam
-    import warnings
-    warnings.filterwarnings("ignore")
-    # ===================== TO BE REMOVED =====================
-
-    some_name_node = Binmask(node_name='binmask_node')
-    rospy.spin()
+    # Initialize the node
+    node = BinmaskNode(node_name='binmask_node')
     
+    # Keep it spinning
+    rospy.spin()

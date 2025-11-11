@@ -1,224 +1,289 @@
 #!/usr/bin/env python3
+"""
+Centroid Node - Detects centroids of colored regions in binary masked images.
 
+This node processes binary masked images to find centroids of colored regions,
+which can be used for line following and path tracking.
+"""
 
-import rospy # type: ignore
-import cv2
-import cv_bridge # type: ignore
-import threading
-import numpy as np
-from math import sqrt 
 import time
+import rospy
+import cv2
+import numpy as np
+from cv_bridge import CvBridge, CvBridgeError
 
 # import DTROS-related classes
-from duckietown.dtros import DTROS,DTParam,NodeType,ParamType # type: ignore
+from duckietown.dtros import DTROS, DTParam, NodeType, ParamType
 
-# import messages and services
-from sensor_msgs.msg import CompressedImage # type: ignore
-from std_msgs.msg import Float32MultiArray, Float32 # type: ignore
+# import messages
+from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import Float32MultiArray, Float32
 
-class Centroids(DTROS):
+
+class CentroidNode(DTROS):
+    """
+    Detects centroids of colored regions in binary masked images.
+    
+    Subscribes to:
+        ~image/mask/compressed (CompressedImage): Binary masked input image
+        
+    Publishes:
+        ~image/centroids (Float32MultiArray): Detected centroid coordinates
+        ~image/centroids/time_characteristics (Float32): Processing time in seconds
+    """
 
     def __init__(self, node_name):
-        super(Centroids, self).__init__(
+        """Initialize the Centroid Node."""
+        super(CentroidNode, self).__init__(
             node_name=node_name,
             node_type=NodeType.PERCEPTION
         )
-        self.centers = []
-        self.points = []
-        self.polyFunction = None
-        self.zeroPoint = [50 , 380]
         
-        # Read color mask  
-       
+        # Load parameters
+        self._load_parameters()
+        
+        # Initialize CV bridge
+        self._cv_bridge = CvBridge()
+        
+        # Initialize state variables
+        self._centers = []
+        self._points = []
+        
+        # Setup publishers
+        self._pub_centroid = rospy.Publisher(
+            '~image/centroids', 
+            Float32MultiArray, 
+            queue_size=1
+        )
+        self._pub_loop_time = rospy.Publisher(
+            '~image/centroids/time_characteristics', 
+            Float32,
+            queue_size=1
+        )
+
+        # Setup subscribers
+        self._sub_image = rospy.Subscriber(
+            '~image/mask/compressed', 
+            CompressedImage, 
+            self._cb_image, 
+            queue_size=1
+        )
+
+        rospy.loginfo(f"[{self.node_name}] Initialized with algorithm {self._centroid_algo}")
+
+    def _load_parameters(self):
+        """Load all node parameters."""
         # Camera parameters
-        self.imageParam = DTParam('~image_param', param_type=ParamType.DICT)
+        image_param = DTParam('~image_param', param_type=ParamType.DICT)
+        self._img_height = image_param.value['height']
+        self._img_width = image_param.value['width']
         
-        # Search area of followed line
-        self.searchArea = DTParam('~search_area', param_type=ParamType.DICT)
+        # Search area parameters
+        search_area_param = DTParam('~search_area', param_type=ParamType.DICT)
+        self._search_area = search_area_param.value
         
-        # Centorid method
-        self.centroidMethod = DTParam('~centroid_search_method', param_type=ParamType.DICT).value
-        self.centroidAlgo = self.centroidMethod['method']
+        # Centroid detection method
+        centroid_method = DTParam('~centroid_search_method', param_type=ParamType.DICT).value
+        self._centroid_algo = centroid_method['method']
         
-        if self.centroidAlgo == 0:
-            self.centroidLowerThreshold = self.centroidMethod['centroid_lower_threshold']
-            self.centroidUpperThreshold = self.centroidMethod['centroid_upper_threshold']
+        # Algorithm-specific parameters
+        if self._centroid_algo == 0:
+            self._centroid_lower_threshold = centroid_method['centroid_lower_threshold']
+            self._centroid_upper_threshold = centroid_method['centroid_upper_threshold']
 
-        self.cvbridge = cv_bridge.CvBridge()
-
-        # Subscribe to mask topic
-        self.sub_image = rospy.Subscriber('~image/mask/compressed', CompressedImage, self.callback, queue_size=1)
+    def _chunk_image(self, image):
+        """
+        Split image into horizontal chunks for processing.
         
-        # Publishers
-        self.pub_centroid = rospy.Publisher('~image/centroids', Float32MultiArray, queue_size=1)
-
-        self.algo_loop_time = rospy.Publisher('~image/centroids/time_characteristics' , Float32 ,queue_size =0)
+        Args:
+            image: Input image to chunk
             
-    def chunk_image(self,image):
-        
+        Returns:
+            List of image chunks
+        """
         chunks = []
-        top = self.searchArea.value['top']
-        bottom = self.searchArea.value['bottom']
-        n = self.searchArea.value['n']
-        dh = (bottom-top)//n
+        top = self._search_area['top']
+        bottom = self._search_area['bottom']
+        n = self._search_area['n']
+        chunk_height = (bottom - top) // n
 
-        for i in range(n-1):
-            chunks.append(image[top+i*dh:top+(i+1)*dh,0:self.imageParam.value['width']])
+        for i in range(n - 1):
+            chunk_start = top + i * chunk_height
+            chunk_end = top + (i + 1) * chunk_height
+            chunks.append(image[chunk_start:chunk_end, 0:self._img_width])
+            
         return chunks
-    
-    def calculate_center(self,image):
 
-        # Convert to grayscale for 
-        grayImage = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    def _calculate_center(self, image):
+        """
+        Calculate centroid of the largest contour in image.
         
-        # Threshold to create a binary image (single channel)
-        _, thresh_image = cv2.threshold(grayImage, 127, 255, cv2.THRESH_BINARY)
-        
-        # Find contours of the object in the thresholded image
-        contours, _ = cv2.findContours(thresh_image, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        # Assuming the largest contour is the object
-        # Get the moments of the largest contour
-        if contours:
-            largest_contour = max(contours, key=cv2.contourArea)
-        else:
-            return None
-        
-        # Calculate moments for the largest contour
-        M = cv2.moments(largest_contour)
-        
-        # Check if the moment is valid to avoid division by zero
-        if M['m00'] != 0:
-            # Calculate the center of mass (centroid)
-            cx = int(M['m10'] / M['m00'])
+        Args:
+            image: Input image
             
-            
-            
-            #self.error_buffer.pop(0)
-            #self.error_buffer.append(self.error['norm'])
-            
-            cy = int(M['m01'] / M['m00'])
-        else:
-            return None
-        
-        return (cx,cy)
-    
-    def get_centroids_of_image(self,image):
-
-        # Read input image
-        img = self.cvbridge.compressed_imgmsg_to_cv2(image)
-        
-        # Convert image to HSV color space
-        k = self.searchArea.value['width_search']
-        cropped_image = img[: , 0:k]
-        
+        Returns:
+            Tuple (cx, cy) or None if no valid contour found
+        """
         # Convert to grayscale
-        grayImage = cv2.cvtColor(cropped_image, cv2.COLOR_BGR2GRAY)
-
+        gray_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        
         # Apply binary threshold
-        _, thresh1 = cv2.threshold(grayImage, 10, 255, cv2.THRESH_BINARY)
+        _, thresh_image = cv2.threshold(gray_image, 127, 255, cv2.THRESH_BINARY)
         
         # Find contours
         contours, _ = cv2.findContours(
-            image=thresh1, 
-            mode=cv2.RETR_EXTERNAL,  # Retrieves only the outer contours
-            method=cv2.CHAIN_APPROX_SIMPLE  # Stores all contour points
+            thresh_image, 
+            cv2.RETR_EXTERNAL, 
+            cv2.CHAIN_APPROX_SIMPLE
         )
-        self.points = []
-        for _, contour in enumerate(contours):
-            M = cv2.moments(contour)
-            A = cv2.contourArea(contour)
-            if self.centroidAlgo == 0:
-                # Check if centorid is in the 
-                if A > self.centroidUpperThreshold or A < self.centroidLowerThreshold:
-                    continue
 
-            # Check if the moment is valid to avoid division by zero
+        if not contours:
+            return None
+        
+        # Get largest contour
+        largest_contour = max(contours, key=cv2.contourArea)
+        
+        # Calculate moments
+        M = cv2.moments(largest_contour)
+        
+        # Calculate centroid
+        if M['m00'] != 0:
+            cx = int(M['m10'] / M['m00'])
+            cy = int(M['m01'] / M['m00'])
+            return (cx, cy)
+        
+        return None
+
+    def _get_centroids_contour_area(self, image):
+        """
+        Find centroids using contour area filtering (Algorithm 0).
+        
+        Args:
+            image: Compressed image message
+        """
+        # Convert image
+        img = self._cv_bridge.compressed_imgmsg_to_cv2(image)
+        
+        # Crop to search width
+        width_search = self._search_area['width_search']
+        cropped_image = img[:, 0:width_search]
+        
+        # Convert to grayscale
+        gray_image = cv2.cvtColor(cropped_image, cv2.COLOR_BGR2GRAY)
+
+        # Apply binary threshold
+        _, thresh_image = cv2.threshold(gray_image, 10, 255, cv2.THRESH_BINARY)
+        
+        # Find contours
+        contours, _ = cv2.findContours(
+            image=thresh_image, 
+            mode=cv2.RETR_EXTERNAL,
+            method=cv2.CHAIN_APPROX_SIMPLE
+        )
+        
+        self._points = []
+        for contour in contours:
+            M = cv2.moments(contour)
+            area = cv2.contourArea(contour)
+            
+            # Filter by area threshold
+            if area > self._centroid_upper_threshold or area < self._centroid_lower_threshold:
+                continue
+
+            # Calculate centroid
             if M['m00'] > 10:
-                # Calculate the center of mass (centroid)
                 cx = int(M['m10'] / M['m00'])
                 cy = int(M['m01'] / M['m00'])
-                self.points.append((cx,cy))
-                        
-    def callback(self, msg) -> None:
+                self._points.append((cx, cy))
 
-        if self.centroidAlgo == 1:
-            try:
-                start = time.time()           
-                # Read input image
-                image = self.cvbridge.compressed_imgmsg_to_cv2(msg)
-                
-                # Chunk image
-                chunks = self.chunk_image(image)
-                top = self.searchArea.value['top']
-                bottom = self.searchArea.value['bottom']
-                n = self.searchArea.value['n']
-                dh = (bottom-top)//n
+    def _get_centroids_chunked(self, image):
+        """
+        Find centroids using image chunking method (Algorithm 1).
+        
+        Args:
+            image: OpenCV image
+        """
+        # Chunk image
+        chunks = self._chunk_image(image)
+        top = self._search_area['top']
+        bottom = self._search_area['bottom']
+        n = self._search_area['n']
+        chunk_height = (bottom - top) // n
 
-                # Calculate the center points of each chunk
-                centers = []
-                for i,chunk in enumerate(chunks):
-                    center_point = self.calculate_center(chunk)
-                    if center_point:
-                        centers.append((center_point[0],center_point[1]+dh*i+top))
-                    else:
-                        centers.append(None)
-                self.points = []
+        # Calculate center points of each chunk
+        centers = []
+        for i, chunk in enumerate(chunks):
+            center_point = self._calculate_center(chunk)
+            if center_point:
+                centers.append((center_point[0], center_point[1] + chunk_height * i + top))
+            else:
+                centers.append(None)
+        
+        self._points = []
+        self._centers = centers
 
-                # Calculate centers of line strips
-                counter = 0
+        # Group consecutive valid centers
+        counter = 0
+        acc_x = 0
+        acc_y = 0
+        
+        for center in centers:
+            if center:
+                acc_x += center[0]
+                acc_y += center[1]
+                counter += 1
+            else:
+                # End of group - calculate average
+                if counter > 0:
+                    self._points.append((acc_x / counter, acc_y / counter))
                 acc_x = 0
                 acc_y = 0
-                for center in centers:
-                    if center:
-                        acc_x += center[0]
-                        acc_y += center[1]
-                        counter += 1
-                    else:
-
-                # Publish the centers 
-                        if counter > 0:
-                            self.points.append((acc_x/counter,acc_y/counter))
-                        acc_x = 0
-                        acc_y = 0
-                        counter = 0 
-                if counter > 0:
-                    self.points.append((acc_x/counter,acc_y/counter))
-                self.centers = centers
-                self.angleThreshold = 3
-
-                # Publish the centers 
-                self.send_points = Float32MultiArray()
-                self.send_points.data = [coordinate for point in self.points for coordinate in point]
-                self.pub_centroid.publish(self.send_points)
-                end = time.time()
-                time_elapsed = end - start 
-                self.algo_loop_time.publish(time_elapsed)
-            except cv_bridge.CvBridgeError as e:
-                rospy.logerr("CvBridge Error: {0}".format(e))
-
-        elif self.centroidAlgo == 0:
-            try:           
-                start = time.time()
-                self.get_centroids_of_image(msg)
-                    
-                # Publish the centers 
-                if self.points:
-                    self.send_points = Float32MultiArray()
-                    self.send_points.data = [coordinate for point in self.points for coordinate in point]
-                    self.pub_centroid.publish(self.send_points)
-                end = time.time()
-                time_elapsed = end - start 
-                self.algo_loop_time.publish(time_elapsed)
-            except cv_bridge.CvBridgeError as e:
-                rospy.logerr("CvBridge Error: {0}".format(e))
-
+                counter = 0
         
-if __name__ == '__main__':
-    # ===================== TO BE REMOVED ===================== 
-    import warnings
-    warnings.filterwarnings("ignore")
-    # ===================== TO BE REMOVED =====================
+        # Handle last group
+        if counter > 0:
+            self._points.append((acc_x / counter, acc_y / counter))
 
-    some_name_node = Centroids(node_name='dashed_line_detection_node')
+    def _cb_image(self, msg):
+        """
+        Process incoming masked image to detect centroids.
+        
+        Args:
+            msg: CompressedImage message
+        """
+        start_time = time.time()
+        
+        try:
+            if self._centroid_algo == 0:
+                # Contour area filtering algorithm
+                self._get_centroids_contour_area(msg)
+                    
+            elif self._centroid_algo == 1:
+                # Image chunking algorithm
+                image = self._cv_bridge.compressed_imgmsg_to_cv2(msg)
+                self._get_centroids_chunked(image)
+            
+            # Publish centroids if found
+            if self._points:
+                centroid_msg = Float32MultiArray()
+                centroid_msg.data = [
+                    coordinate 
+                    for point in self._points 
+                    for coordinate in point
+                ]
+                self._pub_centroid.publish(centroid_msg)
+            
+            # Publish processing time
+            elapsed_time = time.time() - start_time
+            self._pub_loop_time.publish(elapsed_time)
+            
+        except CvBridgeError as e:
+            rospy.logerr(f"[{self.node_name}] CvBridge Error: {e}")
+
+
+if __name__ == '__main__':
+    # Initialize the node
+    node = CentroidNode(node_name='centroid_node')
+    
+    # Keep it spinning
     rospy.spin()

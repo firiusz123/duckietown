@@ -1,15 +1,15 @@
 color:
   lower1:
+  - 21
   - 0
-  - 0
-  - 0
+  - 139
   lower2:
   - 0
   - 0
   - 0
   name: yellow
   upper1:
-  - 127
+  - 31
   - 255
   - 255
   upper2:

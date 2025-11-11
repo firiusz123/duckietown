@@ -1,172 +1,265 @@
 #!/usr/bin/env python3
+"""
+Turn Analyzer Node - Analyzes intersection options based on colored line detection.
 
+This node processes camera images to detect colored lines in different areas of the image
+(forward, left, right) to determine available turning options at intersections.
+"""
 
 import rospy
 import cv2
-import cv_bridge
-import threading
 import numpy as np
-from math import sqrt
+from cv_bridge import CvBridge, CvBridgeError
 
 # import DTROS-related classes
-from duckietown.dtros import \
-    DTROS, \
-    DTParam, \
-    NodeType, \
-    ParamType
+from duckietown.dtros import DTROS, DTParam, NodeType, ParamType
 
-from random import randint
-
-# import messages and services
+# import messages
 from sensor_msgs.msg import CompressedImage
-from std_msgs.msg import Float32MultiArray, Float32, Int32
+from std_msgs.msg import Int32
 from duckietown_msgs.msg import Twist2DStamped
-import message_filters
 
-class TurnAnalyzer(DTROS):
+
+class TurnAnalyzerNode(DTROS):
+    """
+    Analyzes turn options at intersections by detecting colored lines in different image regions.
+    
+    Subscribes to:
+        ~image/in/compressed (CompressedImage): Input camera image
+        ~spinme (Twist2DStamped): Test callback for turning commands
+        
+    Publishes:
+        ~image/out/compressed (CompressedImage): Debug visualization with search areas
+        ~options (Int32): Binary encoded turn options (bit 0=forward, bit 1=left, bit 2=right)
+    """
 
     def __init__(self, node_name):
-        super(TurnAnalyzer, self).__init__(
+        """Initialize the Turn Analyzer Node."""
+        super(TurnAnalyzerNode, self).__init__(
             node_name=node_name,
             node_type=NodeType.PERCEPTION
         )
 
-        self.pub_debug_img = rospy.Publisher('~image/out/compressed', CompressedImage, queue_size=1)
+        # Load parameters
+        self._load_parameters()
         
-        self.pub_turn_options = rospy.Publisher('~options', Int32, queue_size=1)
+        # Initialize CV bridge
+        self._cv_bridge = CvBridge()
         
-        self.sub_image = rospy.Subscriber('~image/in/compressed', CompressedImage, self.callback, queue_size=1)
-        self.sub_test = rospy.Subscriber('~spinme', Twist2DStamped, self.test_cb,queue_size=1)
-
-        # Read color mask  
-        self.color = DTParam('~color', param_type=ParamType.DICT)
-
-        self.cvbridge = cv_bridge.CvBridge()
+        # Setup publishers
+        self._pub_debug_img = rospy.Publisher(
+            '~image/out/compressed', 
+            CompressedImage, 
+            queue_size=1
+        )
+        self._pub_turn_options = rospy.Publisher(
+            '~options', 
+            Int32, 
+            queue_size=1
+        )
         
-        self.hue = None
-        self.saturation = None
-        self.value = None
+        # Setup subscribers
+        self._sub_image = rospy.Subscriber(
+            '~image/in/compressed', 
+            CompressedImage, 
+            self._cb_image, 
+            queue_size=1
+        )
+        self._sub_test = rospy.Subscriber(
+            '~spinme', 
+            Twist2DStamped, 
+            self._cb_test,
+            queue_size=1
+        )
 
-    def forward_threshold(self, image):
-        forward_search_area = self.search_area.value['forward_search_area']
-        cropped_img = image[forward_search_area['top']:forward_search_area['bottom'], :]
-        # rospy.loginfo("Applying forward treshold:")
-        return self.apply_threshold(cropped_img,forward_search_area['threshold'])
+        rospy.loginfo(f"[{self.node_name}] Initialized")
 
-    def left_threshold(self, image):
-        # Set left search area (1/3 of image width)
-        left_search_area = self.search_area.value['left_search_area']
-        cropped_img = image[left_search_area['top']:left_search_area['bottom'], left_search_area['left']:left_search_area['right']]
-        # rospy.loginfo("Applying left treshold:")
-        return self.apply_threshold(cropped_img,left_search_area['threshold'])
+    def _load_parameters(self):
+        """Load all node parameters."""
+        # Read color mask parameters
+        color_param = DTParam('~color', param_type=ParamType.DICT)
+        self._color_line_mask = {
+            k: np.array(v) for k, v in color_param.value.items()
+        }
 
-    def right_threshold(self, image):
-        # Set right search area (last 1/3 of image width)
-        right_search_area = self.search_area.value['right_search_area']
-        cropped_img = image[right_search_area['top']:right_search_area['bottom'], right_search_area['left']:right_search_area['right']]
-        # rospy.loginfo("Applying right treshold:")
-        return self.apply_threshold(cropped_img,right_search_area['threshold'])
+        # Camera parameters
+        image_param = DTParam('~image_param', param_type=ParamType.DICT)
+        self._img_height = image_param.value['height']
+        self._img_width = image_param.value['width']
 
-    def apply_threshold(self, cropped_img, threshold):
-        # Convert image to HSV color space
-        image_hsv = cv2.cvtColor(cropped_img, cv2.COLOR_RGB2HSV)
+        # Search area parameters
+        search_area_param = DTParam('~search_area', param_type=ParamType.DICT)
+        self._forward_search = search_area_param.value['forward_search_area']
+        self._left_search = search_area_param.value['left_search_area']
+        self._right_search = search_area_param.value['right_search_area']
 
-        lower_mask = cv2.inRange(image_hsv, self.color_line_mask['lower1'], self.color_line_mask['upper1'])
-        upper_mask = cv2.inRange(image_hsv, self.color_line_mask['lower2'], self.color_line_mask['upper2'])
+    def _apply_threshold(self, cropped_img, threshold):
+        """
+        Apply HSV color threshold to detect colored lines.
+        
+        Args:
+            cropped_img: BGR image crop to analyze
+            threshold: Minimum number of non-zero pixels to detect a line
+            
+        Returns:
+            1 if line detected (non-zero pixels > threshold), 0 otherwise
+        """
+        # Convert to HSV color space
+        image_hsv = cv2.cvtColor(cropped_img, cv2.COLOR_BGR2HSV)
 
-        # Combine the masks
+        # Apply color masks
+        lower_mask = cv2.inRange(
+            image_hsv, 
+            self._color_line_mask['lower1'], 
+            self._color_line_mask['upper1']
+        )
+        upper_mask = cv2.inRange(
+            image_hsv, 
+            self._color_line_mask['lower2'], 
+            self._color_line_mask['upper2']
+        )
+
+        # Combine masks
         full_mask = cv2.bitwise_or(lower_mask, upper_mask)
-
-        # Apply mask to image
-        result_image = cv2.bitwise_and(cropped_img, cropped_img, mask=full_mask)
-        
         non_zero_pixels = cv2.countNonZero(full_mask)
 
-        # non_zero_pixels = np.count_nonzero(result_image)
-        # rospy.loginfo(f"{non_zero_pixels} {threshold}")
-        if non_zero_pixels > threshold:
-            return 1
-        else:
-            return 0
+        return 1 if non_zero_pixels > threshold else 0
 
-    def test_cb(self,msg):
-        rospy.loginfo(f"Well it's turning alright {msg.data}")
+    def _check_forward(self, image):
+        """Check for line in forward search area."""
+        cropped_img = image[
+            self._forward_search['top']:self._forward_search['bottom'], 
+            :
+        ]
+        return self._apply_threshold(cropped_img, self._forward_search['threshold'])
 
-    def callback(self,msg):
-        try:
-            # Camera parameters
-            self.image_param = DTParam('~image_param', param_type=ParamType.DICT)
+    def _check_left(self, image):
+        """Check for line in left search area."""
+        cropped_img = image[
+            self._left_search['top']:self._left_search['bottom'], 
+            self._left_search['left']:self._left_search['right']
+        ]
+        return self._apply_threshold(cropped_img, self._left_search['threshold'])
 
-            # Search area of followed line
-            self.search_area = DTParam('~search_area', param_type=ParamType.DICT)
-            
-            # Convert color mask to np.array
-            self.color_line_mask = {k : np.array(v) for k, v in self.color.value.items()}
-            
-            image = self.cvbridge.compressed_imgmsg_to_cv2(msg)
-            # debug_out_image = self.cvbridge.cv2_to_compressed_imgmsg(np.concatenate(([image]),axis=1).reshape(
-            #    (self.image_param.value['height'], self.image_param.value['width'], 3)), 'jpg')
+    def _check_right(self, image):
+        """Check for line in right search area."""
+        cropped_img = image[
+            self._right_search['top']:self._right_search['bottom'], 
+            self._right_search['left']:self._right_search['right']
+        ]
+        return self._apply_threshold(cropped_img, self._right_search['threshold'])
 
-            image = cv2.blur(image,(5,5))
-            # Convert image to HSV color space
-            image_hsv = cv2.cvtColor(image,cv2.COLOR_RGB2HSV)
-            
-            lower_mask = cv2.inRange(image_hsv,self.color_line_mask['lower1'], self.color_line_mask['upper1'])
-            upper_mask = cv2.inRange(image_hsv, self.color_line_mask['lower2'], self.color_line_mask['upper2'])
-            # else:
-            #     lower_mask = cv2.inRange()
-            # Combine the masks
-            full_mask = cv2.bitwise_or(lower_mask, upper_mask)
-
-            result_image = cv2.bitwise_and(image,image, mask=full_mask)
-
-            forward_search_area = self.search_area.value['forward_search_area']
-            left_search_area = self.search_area.value['left_search_area']
-            right_search_area = self.search_area.value['right_search_area']
-            
-            # Draw forward search area boundaries
-            cv2.line(result_image, (0, forward_search_area['top']), (self.image_param.value['width'], forward_search_area['top']), (0, 255, 0), 2)  # Green
-            cv2.line(result_image, (0, forward_search_area['bottom']), (self.image_param.value['width'], forward_search_area['bottom']), (0, 255, 0), 2)  # Green
-
-            # Draw left search area boundaries
-            cv2.line(result_image, (left_search_area['right'], left_search_area['top']), (left_search_area['right'], left_search_area['bottom']), (255, 0, 0), 2)  # Blue
-
-            # Draw right search area boundaries
-            cv2.line(result_image, (right_search_area['left'], right_search_area['top']), (right_search_area['left'], right_search_area['bottom']), (255, 0, 0), 2)  # Blue
-            
-            debug_out_image = self.cvbridge.cv2_to_compressed_imgmsg(np.concatenate(([result_image]),axis=1).reshape(
-            (self.image_param.value['height'], self.image_param.value['width'], 3)), 'jpg')
-            # left_search_area = {
-            #     'top': 0,
-            #     'bottom': self.image_param.value['height'],
-            #     'left': 0,
-            #     'right': self.image_param.value['width'] // 3
-            # }
-
-            debug_out_image.header.stamp = rospy.Time.now()
-            self.pub_debug_img.publish(debug_out_image)
-            values = [None] * 3
-            functions = [ self.forward_threshold, self.left_threshold, self.right_threshold ]
-            for index, function in enumerate(functions):
-                values[index] = function(result_image)
-            sum_ = 0
-            for i in range(3):
-                sum_ += values[i] * 2**i
-            self.pub_turn_options.publish(sum_)
-            # self.pub_turn_options.publish(randint(1,7))
-
-        except cv_bridge.CvBridgeError as e:
-            rospy.logerr("CvBridge Error: {0}".format(e))
-
-
-
+    def _draw_search_areas(self, image):
+        """
+        Draw search area boundaries on image for visualization.
         
-if __name__ == '__main__':
-    # ===================== TO BE REMOVED ===================== 
-    import warnings
-    warnings.filterwarnings("ignore")
-    # ===================== TO BE REMOVED =====================
+        Args:
+            image: Image to draw on (modified in place)
+        """
+        # Draw forward search area boundaries (green)
+        cv2.line(
+            image, 
+            (0, self._forward_search['top']), 
+            (self._img_width, self._forward_search['top']), 
+            (0, 255, 0), 
+            2
+        )
+        cv2.line(
+            image, 
+            (0, self._forward_search['bottom']), 
+            (self._img_width, self._forward_search['bottom']), 
+            (0, 255, 0), 
+            2
+        )
 
-    some_name_node = TurnAnalyzer(node_name='binmask_node')
-    rospy.spin()
+        # Draw left search area boundaries (blue)
+        cv2.line(
+            image, 
+            (self._left_search['right'], self._left_search['top']), 
+            (self._left_search['right'], self._left_search['bottom']), 
+            (255, 0, 0), 
+            2
+        )
+
+        # Draw right search area boundaries (blue)
+        cv2.line(
+            image, 
+            (self._right_search['left'], self._right_search['top']), 
+            (self._right_search['left'], self._right_search['bottom']), 
+            (255, 0, 0), 
+            2
+        )
+
+    def _cb_test(self, msg):
+        """Test callback for debugging turn commands."""
+        rospy.loginfo(f"[{self.node_name}] Received turn command: {msg.data}")
+
+    def _cb_image(self, msg):
+        """
+        Process incoming camera image to detect turn options.
+        
+        Args:
+            msg: CompressedImage message
+        """
+        try:
+            # Convert compressed image to cv2
+            image = self._cv_bridge.compressed_imgmsg_to_cv2(msg)
+            
+            # Apply blur to reduce noise
+            image = cv2.blur(image, (5, 5))
+            
+            # Convert to HSV color space
+            image_hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+            
+            # Apply color masks
+            lower_mask = cv2.inRange(
+                image_hsv,
+                self._color_line_mask['lower1'], 
+                self._color_line_mask['upper1']
+            )
+            upper_mask = cv2.inRange(
+                image_hsv, 
+                self._color_line_mask['lower2'], 
+                self._color_line_mask['upper2']
+            )
+            
+            # Combine masks
+            full_mask = cv2.bitwise_or(lower_mask, upper_mask)
+            result_image = cv2.bitwise_and(image, image, mask=full_mask)
+            
+            # Draw search area boundaries for visualization
+            self._draw_search_areas(result_image)
+            
+            # Publish debug image
+            debug_msg = self._cv_bridge.cv2_to_compressed_imgmsg(
+                result_image, 
+                'jpg'
+            )
+            debug_msg.header.stamp = rospy.Time.now()
+            self._pub_debug_img.publish(debug_msg)
+            
+            # Check each direction for line detection
+            forward_detected = self._check_forward(result_image)
+            left_detected = self._check_left(result_image)
+            right_detected = self._check_right(result_image)
+            
+            # Encode turn options as binary (bit 0=forward, bit 1=left, bit 2=right)
+            turn_options = (
+                forward_detected * (2**0) + 
+                left_detected * (2**1) + 
+                right_detected * (2**2)
+            )
+            
+            # Publish turn options
+            self._pub_turn_options.publish(turn_options)
+
+        except CvBridgeError as e:
+            rospy.logerr(f"[{self.node_name}] CvBridge Error: {e}")
+
+
+if __name__ == '__main__':
+    # Initialize the node
+    node = TurnAnalyzerNode(node_name='turn_analyzer_node')
     
+    # Keep it spinning
+    rospy.spin()
