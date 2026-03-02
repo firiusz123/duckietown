@@ -83,7 +83,7 @@ then
         -v /var/run/avahi-daemon/socket:/var/run/avahi-daemon/socket \
         -v /tmp/.X11-unix:/tmp/.X11-unix \
         -v /var/run/avahi-daemon/socket:/var/run/avahi-daemon/socket \
-        -e DISPLAY=unix$DISPLAY \
+        -e DISPLAY=$DISPLAY \
         --network host \
         --privileged \
         --runtime=nvidia \

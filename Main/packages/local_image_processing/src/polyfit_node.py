@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import time
 import rospy # type: ignore
 import cv2
 import cv_bridge # type: ignore
@@ -51,6 +52,12 @@ class Polyfit(DTROS):
         # Publishers
         self.pub_error = rospy.Publisher('~image/error' , Float32 , queue_size = 1)
         
+        self.pub_elapsed_time = rospy.Publisher(
+            '~image/polyfit_time', 
+            Float32,
+            queue_size=1
+        )
+
         # Poly function and desired horizontal line that should return desired point on polynomial
         self.polyFunction = None
         self.zeroPoint = [ self.point_param.value["pointX"],self.point_param.value["pointY"] ]
@@ -174,7 +181,11 @@ class Polyfit(DTROS):
             self.points = list(zip(merged_points[::2], merged_points[1::2]))
             
             # Fit the best curve through the points
+            start = time.time()
             self.polyfit()
+            finish = time.time()
+            diff = finish - start
+            self.pub_elapsed_time.publish(diff)
             if self.polyFunction == None or len(self.points) == 0 or self.points == None:
                 msg1 = Float32()
                 msg1.data = self.error['norm'] if self.error['norm'] != None else 0
