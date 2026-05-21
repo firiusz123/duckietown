@@ -29,9 +29,89 @@ The Duckietown Main Stack provides a complete autonomous driving pipeline for Du
 
 ---
 
+### Main Algorithm Overview
+The simplified graph of the algorithm looks as follows:
+<p align="center">
+    <img src="Main/docs/images/main_algorithm.png" width="60%">
+</p>
+
+The figures below present the overall perception of the robot.
+
+<p align="center">
+    <img src="Main/docs/images/Figure_1_simplified.png" width="48%">
+    <img src="Main/docs/images/Figure_2.png" width="48%">
+</p>
+
+<p align="center">
+    <em>Overview of the autonomous driving and perception pipeline.</em>
+</p>
+
+---
+
+### Histogram Matching for Illumination Adaptation
+
+To improve robustness under dynamically changing lighting conditions, a histogram matching module was developed.
+The system performs histogram transformation between reference and source frames in both LAB and RGB color spaces.
+
+---
+
+#### LAB Histogram Matching
+
+<p align="center">
+    <img src="Main/docs/images/hist_lab_a_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/hist_lab_b_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/hist_lab_trans_frameA607_frameB769.png" width="31%">
+</p>
+
+<p align="center">
+    <em>
+    (a) Source image histogram in LAB color space.
+    (b) Reference histogram in LAB color space.
+    (c) Histogram matching result in LAB color space.
+    </em>
+</p>
+
+---
+
+#### RGB Histogram Matching
+
+<p align="center">
+    <img src="Main/docs/images/hist_rgb_a_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/hist_rgb_b_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/hist_rgb_trans_frameA607_frameB769.png" width="31%">
+</p>
+
+<p align="center">
+    <em>
+    (a) Source image histogram in RGB color space.
+    (b) Reference histogram in RGB color space.
+    (c) Histogram matching result in RGB color space.
+    </em>
+</p>
+
+---
+
+#### Image Transformation Result
+
+<p align="center">
+    <img src="Main/docs/images/image_a_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/image_b_frameA607_frameB769.png" width="31%">
+    <img src="Main/docs/images/image_trans_frameA607_frameB769.png" width="31%">
+</p>
+
+<p align="center">
+    <em>
+    (a) Source image.
+    (b) Reference image.
+    (c) Histogram matched with image (a) to image(b)
+    </em>
+</p>
+
+---
+
 ## 📂 Repository Structure
 
-```
+```text
 Main/
 ├── apps/                           # High-level applications and demos
 ├── assets/                         # Supporting assets
@@ -40,6 +120,7 @@ Main/
 │   ├── rqt/                       # RQT GUI configurations
 │   └── tensorflow/                # TensorFlow container & configs
 ├── docs/                           # Documentation
+│   ├── images/                    # README and documentation images
 │   └── packages/                  # Package-specific documentation
 ├── html/                           # HTML-based outputs
 ├── images/                         # Image assets and datasets
@@ -69,6 +150,7 @@ Main/
 - Complete image processing pipeline with camera calibration
 - Line detection and ground projection
 - Color normalization using anti-instagram algorithm
+- Histogram matching for illumination adaptation
 - AprilTag detection and pose estimation
 
 ### 🎮 Control Modules
@@ -142,36 +224,49 @@ Run the full perception and control stack:
 roslaunch complete_image_pipeline all.launch
 ```
 
+---
+
 ### Launch Individual Modules
 
-**AprilTag Detection**
+#### AprilTag Detection
+
 ```bash
 roslaunch apriltag apriltag.launch
 ```
 
-**Lane Following with PID Controller**
+#### Lane Following with PID Controller
+
 ```bash
 roslaunch controllers pid_lane.launch
 ```
 
-**Finite State Machine Orchestrator**
+#### Finite State Machine Orchestrator
+
 ```bash
 roslaunch fsm fsm.launch
 ```
 
+---
+
 ### Neural Network Training
 
 1. Navigate to Jupyter notebooks:
-   ```bash
-   cd assets/jupyter/
-   ```
+
+```bash
+cd assets/jupyter/
+```
 
 2. Launch Jupyter:
-   ```bash
-   jupyter notebook
-   ```
 
-3. TensorFlow container setup available in `assets/tensorflow/`
+```bash
+jupyter notebook
+```
+
+3. TensorFlow container setup available in:
+
+```text
+assets/tensorflow/
+```
 
 ---
 
@@ -189,27 +284,45 @@ roslaunch fsm fsm.launch
 - **ROS**: Noetic (recommended)
 - **Python**: 3.x
 - **Container**: Docker required for containerized workflows
-- **Tested**: Duckietown software baseline
+- **Tested On**: Duckietown software baseline
+
+---
 
 ### Contributing
 
-Contributions are welcome! Please ensure your code follows the existing structure and includes appropriate documentation.
+Contributions are welcome.
+
+Please ensure:
+- Code follows the existing repository structure
+- ROS nodes are documented
+- Launch files remain modular
+- New packages include README documentation
+- Neural network models include training details
 
 ---
 
 ## 📜 License
 
-This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
+This project is licensed under the **MIT License**.
+
+See the `LICENSE` file for details.
 
 ---
 
 ## 🔗 Resources
 
-- [Duckietown Project](https://www.duckietown.org/)
-- [ROS Documentation](http://wiki.ros.org/)
-- [Repository Issues](https://github.com/firiusz123/duckietown/issues)
+- Duckietown Project: https://www.duckietown.org/
+- ROS Documentation: http://wiki.ros.org/
+- Repository Issues: https://github.com/firiusz123/duckietown/issues
+
+
 
 ---
 
-**Made with 🦆 by the Duckietown Community**
-**Readme generated by LLM**
+<p align="center">
+    <b>Made with 🦆 for Duckietown autonomous systems research</b>
+</p>
+
+<p align="center">
+    <sub>README generated and refined with LLM assistance</sub>
+</p>
